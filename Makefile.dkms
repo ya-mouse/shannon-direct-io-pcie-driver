@@ -1,5 +1,5 @@
 #COMMIT_REV := $(shell git describe  --always --abbrev=12)
-COMMIT_REV := 3.4.3.3
+COMMIT_REV := 3.4.3.4
 DKMS_DEST ?= /var/lib/dkms/shannon/$(COMMIT_REV)/source
 KERNEL_VERSION ?= $(shell uname -r)
 # statically link for inclusion in initramfs
@@ -27,7 +27,11 @@ rpm:	build
 src_install:
 	install -o root -g root -m 0755 -d $(DKMS_DEST)
 	rsync -r . $(DKMS_DEST)/
-	sed "s/PACKAGE_VERSION=/PACKAGE_VERSION=$(COMMIT_REV)/" dkms.conf > "$(DKMS_DEST)/dkms.conf"
+	# Anchor and match the whole line: an unanchored s/PACKAGE_VERSION=/.../
+	# inserts COMMIT_REV *before* the value already in dkms.conf, producing
+	# e.g. "PACKAGE_VERSION=3.4.3.43.4.3.3". Kbuild reads PACKAGE_VERSION to
+	# set MODULE_VERSION, so a mangle here reaches the built module too.
+	sed "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=$(COMMIT_REV)/" dkms.conf > "$(DKMS_DEST)/dkms.conf"
 
 .PHONY: boot_conf
 boot_conf:

@@ -793,6 +793,15 @@ static void __exit shannon_exit(void)
 }
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("3.4.3.3");
+/*
+ * Supplied by Kbuild as -DSHANNON_MODULE_VERSION, read from dkms.conf's
+ * PACKAGE_VERSION, so `modinfo version` cannot drift from the version the
+ * package is built and shipped under. Do not hardcode a number here -- that is
+ * what this replaces.
+ */
+#ifndef SHANNON_MODULE_VERSION
+#define SHANNON_MODULE_VERSION "unknown"
+#endif
+MODULE_VERSION(SHANNON_MODULE_VERSION);
 module_init(shannon_init);
 module_exit(shannon_exit);

@@ -304,6 +304,38 @@ static int shannon_should_trim_bio(shannon_bio_t *bio)
 
 }
 
+/*
+ * Payload-less ops we cannot service.
+ *
+ * REQ_OP_WRITE_ZEROES (4.7+) encodes the range to zero in bi_iter.bi_size and
+ * submits a *zero-vector* bio: bi_io_vec == NULL and bi_vcnt == 0 by
+ * definition, because the device is expected to supply the zeroes itself.
+ * There is nothing for shannon_convert_bio() to build an sg list out of, and
+ * the core has no write-zeroes command.
+ *
+ * Note the bi_size == 0 early-out in shannon_make_request() does *not* catch
+ * these: their bi_size is the length of the range, not zero.
+ *
+ * We must not advertise the capability (see shannon_trim_setting()).  If such a
+ * bio nonetheless arrives, fail it with -EOPNOTSUPP rather than -EINVAL: that
+ * is the error blkdev_issue_zeroout(), LVM and blkdiscard -z key their
+ * "fall back to writing explicit zero pages" on.  -EINVAL makes every caller
+ * fail outright -- which is exactly what broke `lvcreate` ("Failed to
+ * initialize logical volume ... Aborting. Failed to wipe start of new LV.").
+ *
+ * Do NOT be tempted to route this to shannon_discard(): discard is not
+ * zero-guaranteed on this FTL -- reads of a discarded range still return the
+ * old data -- so WRITE_ZEROES -> trim would silently fail to zero.
+ */
+static int shannon_unsupported_payload_less_op(shannon_bio_t *bio)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+	if (bio_op((struct bio *)bio) == REQ_OP_WRITE_ZEROES)
+		return -EOPNOTSUPP;
+#endif
+	return 0;
+}
+
 
 void shannon_queue_flag_set(int flag, shannon_request_queue_t *queue)
 {
@@ -335,12 +367,18 @@ void shannon_queue_flag_clear(int flag, shannon_request_queue_t *queue)
 void shannon_trim_setting(shannon_request_queue_t *queue)
 {
 	struct request_queue *rq = (struct request_queue *)queue;
-	/* 6.9: blk_queue_max_discard_sectors / blk_queue_max_write_zeroes_sectors
-	 * were removed (bdev_max_discard_sectors is a getter); set the
-	 * queue_limits fields directly, as the old inlines did. */
+	/* 6.9: blk_queue_max_discard_sectors was removed
+	 * (bdev_max_discard_sectors is a getter); set the queue_limits field
+	 * directly, as the old inline did. */
 	rq->limits.discard_granularity = PAGE_SIZE;
 	rq->limits.max_discard_sectors = (UINT_MAX >> 9) & ~7;
-	rq->limits.max_write_zeroes_sectors = (UINT_MAX >> 9) & ~7;
+	/*
+	 * Do NOT advertise REQ_OP_WRITE_ZEROES -- we cannot service it.  See
+	 * shannon_unsupported_payload_less_op().  Advertising it made
+	 * blkdev_issue_zeroout() take the WRITE_ZEROES path instead of its
+	 * zero-page fallback, and every such bio was then rejected.
+	 */
+	rq->limits.max_write_zeroes_sectors = 0;
 }
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 void shannon_trim_setting(shannon_request_queue_t *queue)
@@ -348,7 +386,8 @@ void shannon_trim_setting(shannon_request_queue_t *queue)
 	struct request_queue *rq = (struct request_queue *)queue;
 	rq->limits.discard_granularity = PAGE_SIZE;
 	blk_queue_max_discard_sectors(rq, (UINT_MAX >> 9) & ~7);
-	blk_queue_max_write_zeroes_sectors(rq, (UINT_MAX >> 9) & ~7);
+	/* not supported -- see shannon_unsupported_payload_less_op() */
+	blk_queue_max_write_zeroes_sectors(rq, 0);
 }
 #else
 void shannon_trim_setting(shannon_request_queue_t *queue)
@@ -367,6 +406,12 @@ void shannon_trim_setting(shannon_request_queue_t *queue)
 #endif
 
 	((struct request_queue *)queue)->limits.max_discard_sectors = (UINT_MAX >> 9) & ~7;
+
+	/*
+	 * max_write_zeroes_sectors is deliberately left at 0: this driver
+	 * cannot service REQ_OP_WRITE_ZEROES.  Do not "helpfully" advertise it
+	 * here -- see shannon_unsupported_payload_less_op().
+	 */
 
 // #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 37) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
 //         ((struct request_queue *)queue)->limits.discard_zeroes_data = 1;
@@ -705,8 +750,22 @@ int shannon_convert_bio(struct shannon_bio *sbio, shannon_bio_t *lbio, unsigned 
 	}
 
 	if (!bio->bi_io_vec) {
-		debugs0("bio->bi_io_vec is NULL\n");
-		return -EINVAL;
+		/*
+		 * A bio with no bvec carries no data to map.  That is normal for
+		 * payload-less ops such as REQ_OP_WRITE_ZEROES, which are
+		 * rejected earlier in shannon_make_request(); landing here means
+		 * an op we did not anticipate.  Answer -EOPNOTSUPP, which lets
+		 * callers fall back, rather than -EINVAL, which fails them hard.
+		 * Name the op: "bi_io_vec is NULL" on its own says nothing about
+		 * why, which made this very hard to diagnose from dmesg.
+		 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+		debugs0("bio has no payload (op=%u bi_size=%u bi_vcnt=%u)\n",
+			bio_op(bio), get_bi_size(lbio), bio->bi_vcnt);
+#else
+		debugs0("bio has no payload (bi_size=%u)\n", get_bi_size(lbio));
+#endif
+		return -EOPNOTSUPP;
 	}
 
 	sbio->bio_size = get_bi_size(lbio);
@@ -1015,6 +1074,13 @@ int shannon_make_request(shannon_request_queue_t *q, shannon_bio_t *bio)
 		return 0;
 	}
 
+	ret = shannon_unsupported_payload_less_op(bio);
+	if (unlikely(ret)) {
+		debugs0("unsupported payload-less op, ret=%d.\n", ret);
+		shannon_bio_endio(bio, ret);
+		return 0;
+	}
+
 	if (unlikely(get_bi_size(bio) == 0)) {
 		shannon_bio_endio(bio, 0);
 		return 0;
@@ -1125,6 +1191,14 @@ int shannon_make_request_ns(shannon_request_queue_t *q, shannon_bio_t *bio)
 		trim_end = trim_end >> (logicb_shift - 9);
 		shannon_discard_ns(ns, trim_start, trim_end, 0);
 		shannon_bio_endio(bio, 0);
+		decrease_ns_pending_bios(ns);
+		return 0;
+	}
+
+	ret = shannon_unsupported_payload_less_op(bio);
+	if (unlikely(ret)) {
+		debugs0("unsupported payload-less op, ret=%d.\n", ret);
+		shannon_bio_endio(bio, ret);
 		decrease_ns_pending_bios(ns);
 		return 0;
 	}
@@ -1601,6 +1675,24 @@ int shannon_disk_xfer_request(struct shannon_dev *sdev, struct request *rq)
 #endif
 		return 0;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+	/*
+	 * REQ_OP_WRITE_ZEROES is unsupported -- see
+	 * shannon_unsupported_payload_less_op().  With
+	 * max_write_zeroes_sectors left at 0 the block layer should never build
+	 * one, but refuse cleanly rather than walk an empty sg list.
+	 */
+	if (unlikely(req_op(rq) == REQ_OP_WRITE_ZEROES)) {
+		debugs1("skip unsupported write-zeroes request.\n");
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
+		rq->errors = LREQ_IO_ERROR;
+		shannon_end_request(rq);
+#else
+		shannon_end_request(rq, LREQ_IO_ERROR);
+#endif
+		return 0;
+	}
+#endif
 #endif
 
 	if (unlikely(shannon_blk_rq_bytes(rq) == 0)) {
